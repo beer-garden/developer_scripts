@@ -8,9 +8,12 @@ from pathlib import Path
 import uvicorn
 from brewtils import EasyClient, SystemClient
 from fastmcp import FastMCP
+from fastmcp.server.auth import AuthCheck, AuthContext
+from fastmcp.server.dependencies import get_http_headers
 from fastmcp.tools import Tool
 from fastmcp.tools.tool_transform import ArgTransform
 from fastmcp.utilities.logging import get_logger
+from mcp.types import ToolAnnotations
 
 logging.basicConfig(level=logging.INFO)
 logger = get_logger("bg_fastmpc")
@@ -40,6 +43,8 @@ client_key = os.environ.get("MCP_BG_CLIENT_KEY", None)
 if client_key and client_key != "":
     bg_connection_args["client_key"] = client_key
 
+auth_user_header = os.environ.get("BG_USERNAME_HEADER", None)
+auth_user_roles_header = os.environ.get("BG_USER_ROLES", None)
 
 tags = []
 for bg_tag in os.environ.get("MCP_BG_TAGS", "").split(","):
@@ -71,6 +76,26 @@ if bg_whitelist:
         logger.error(f"Failed to load white list commands at {bg_whitelist}")
 
 
+def require_proxied_role(*required_roles: str) -> AuthCheck:
+    """Factory that checks for required roles in a proxy-injected header."""
+
+    def check(ctx: AuthContext) -> bool:
+
+        # If Headers or no roles set, skip auth check
+        if len(required_roles) == 0 or auth_user_roles_header is None:
+            return True
+
+        headers = get_http_headers(include_all=True)
+        # HTTP headers from get_http_headers() are lowercase
+        raw_roles = headers.get(auth_user_roles_header, "")
+
+        # Parse comma-separated (or space-separated) roles
+        user_roles = {r.strip() for r in raw_roles.split(",") if r.strip()}
+        return any(role in user_roles for role in required_roles)
+
+    return check
+
+
 def run_cmd(
     namespace: str,
     system_name: str,
@@ -90,12 +115,18 @@ def run_cmd(
             **bg_connection_args,
         ),
         command_name,
-    )(_blocking=True, **parameters)
+    )(_blocking=True, _commant="Generated via MCP Server", **parameters)
 
-    if request.error:
+    if hasattr(request, "error_message") and request.error_message is not None:
         return request.error_message
 
-    return request.output
+    if hasattr(request, "output") and request.output is not None:
+        return request.output
+
+    if hasattr(request, "status") and request.status == "SUCCESS":
+        return ""
+
+    return request
 
 
 def parameter_type_mapping(parameter_type: str):
@@ -128,6 +159,8 @@ def generate_commands():
                 ):
                     include = False
 
+                    auth_roles = []
+                    all_roles = False
                     # Check Tags
                     if (
                         tags
@@ -173,10 +206,25 @@ def generate_commands():
                                                 ):
                                                     include = True
 
+                                                    if (
+                                                        not all_roles
+                                                        and "roles" in option
+                                                        and len(option["roles"]) > 0
+                                                    ):
+                                                        for role in option["roles"]:
+                                                            auth_roles.append(role)
+                                                    else:
+                                                        all_roles = True
+
                 else:
                     include = True
 
                 if include:
+
+                    if all_roles:
+                        # Reset roles to empty to support wildcard
+                        auth_roles = []
+
                     inputs = []
                     for parameter in command.parameters:
                         if parameter.default:
@@ -201,48 +249,62 @@ def generate_commands():
                     inputs.sort(key=len)
 
                     logger.info(
-                        f"Loading {system.namespace}-{system.name}-{instance.name}-{system.version}-{command.name}"
+                        f"Loading {system.namespace}-{system.name}-{instance.name}-{system.version}-{command.name}:: Roles={auth_roles}"
                     )
-                    mcp.add_tool(
-                        Tool.from_tool(
-                            tool=run_cmd,
-                            name=f"{system.namespace}-{system.name}-{system.version}-{instance.name}_{command.name}",
-                            title=(
-                                command.display_name
-                                if command.display_name
-                                else command.name
+
+                    tool_name = f"{system.namespace}-{system.name}-{instance.name if instance.name != 'default' else ''}-{system.version}_{command.name}"
+
+                    if len(tool_name) > 64:
+                        tool_name = f"{system.namespace}-{system.name[10:]}-{instance.name if instance.name != 'default' else ''}-{system.version}_{command.name}"
+
+                    if len(tool_name) > 64:
+                        tool_name = f"{system.namespace}-{system.name[10:]}-{instance.name[10:] if instance.name != 'default' else ''}-{system.version}_{command.name}"
+
+                    new_tool = Tool.from_tool(
+                        tool=run_cmd,
+                        name=tool_name,
+                        title=(
+                            command.display_name
+                            if command.display_name
+                            else command.name
+                        ),
+                        description=f"Namespace={system.namespace} System={system.name} Version={system.version} Instance={instance.name} Description={command.description}",
+                        meta={
+                            "namespace": system.namespace,
+                            "system": system.name,
+                            "version": system.version,
+                            "instance": instance.name,
+                        },
+                        tags=[command.command_type],
+                        annotations=ToolAnnotations(
+                            readOnlyHint=command.command_type in ["INFO", "TEMP"],
+                            openWorldHint=len(getattr(system, "requires", [])) > 0,
+                        ),
+                        transform_args={
+                            # Set from looped system
+                            "namespace": ArgTransform(
+                                hide=True, default=system.namespace
                             ),
-                            description=f"Namespace={system.namespace} System={system.name} Version={system.version} Instance={instance.name} Description={command.description}",
-                            meta={
-                                "namespace": system.namespace,
-                                "system": system.name,
-                                "version": system.version,
-                                "instance": instance.name,
-                            },
-                            transform_args={
-                                # Set from looped system
-                                "namespace": ArgTransform(
-                                    hide=True, default=system.namespace
-                                ),
-                                "system_name": ArgTransform(
-                                    hide=True, default=system.name
-                                ),
-                                "system_version": ArgTransform(
-                                    hide=True, default=system.version
-                                ),
-                                "instance_name": ArgTransform(
-                                    hide=True, default=instance.name
-                                ),
-                                "command_name": ArgTransform(
-                                    hide=True, default=command.name
-                                ),
-                                # Override a default schema
-                                "parameters": ArgTransform(
-                                    type=make_dataclass("Parameters", inputs)
-                                ),
-                            },
-                        )
+                            "system_name": ArgTransform(hide=True, default=system.name),
+                            "system_version": ArgTransform(
+                                hide=True, default=system.version
+                            ),
+                            "instance_name": ArgTransform(
+                                hide=True, default=instance.name
+                            ),
+                            "command_name": ArgTransform(
+                                hide=True, default=command.name
+                            ),
+                            # Override a default schema
+                            "parameters": ArgTransform(
+                                type=make_dataclass("Parameters", inputs)
+                            ),
+                        },
                     )
+                    if len(auth_roles) > 0:
+                        new_tool.auth = require_proxied_role(*auth_roles)
+
+                    mcp.add_tool(new_tool)
 
 
 generate_commands()
