@@ -49,6 +49,7 @@ services:
     container_name: fastmcp-server
     volumes:
       - ./whitelist.json:/app/whitelist.json
+      - ./skills:/app/skills
     environment:
       - MCP_BG_HOST=beer-garden 
       - MCP_BG_PORT=2337 

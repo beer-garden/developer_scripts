@@ -4,12 +4,15 @@ import logging
 import os
 from dataclasses import field, make_dataclass
 from pathlib import Path
+from typing import Literal, TypeAlias
 
 import uvicorn
 from brewtils import EasyClient, SystemClient
+from brewtils.schema_parser import SchemaParser
 from fastmcp import FastMCP
 from fastmcp.server.auth import AuthCheck, AuthContext
 from fastmcp.server.dependencies import get_http_headers
+from fastmcp.skills.provider import SkillsDirectoryProvider
 from fastmcp.tools import Tool
 from fastmcp.tools.tool_transform import ArgTransform
 from fastmcp.utilities.logging import get_logger
@@ -19,7 +22,15 @@ logging.basicConfig(level=logging.INFO)
 logger = get_logger("bg_fastmpc")
 
 # Initialize FastMCP
-mcp = FastMCP(name="MCP_Beergarden")
+mcp = FastMCP(
+    name="MCP_Beergarden",
+    providers=[
+        SkillsDirectoryProvider(
+            roots=Path("skills"),
+            reload=True,
+        )
+    ],
+)
 
 bg_connection_args = {
     "bg_host": os.environ.get("MCP_BG_HOST", "localhost"),
@@ -115,7 +126,7 @@ def run_cmd(
             **bg_connection_args,
         ),
         command_name,
-    )(_blocking=True, _commant="Generated via MCP Server", **parameters)
+    )(_blocking=True, _comment="Generated via MCP Server", **parameters)
 
     if hasattr(request, "error_message") and request.error_message is not None:
         return request.error_message
@@ -270,14 +281,19 @@ def generate_commands():
                         ),
                         description=f"Namespace={system.namespace} System={system.name} Version={system.version} Instance={instance.name} Description={command.description}",
                         meta={
+                            "generated": True,
+                            "garden": system.garden_name,
                             "namespace": system.namespace,
                             "system": system.name,
                             "version": system.version,
                             "instance": instance.name,
+                            "command": command.name,
                         },
-                        tags=[command.command_type],
+                        tags=[command.tags],
                         annotations=ToolAnnotations(
+                            # Info/Temp are PLAN, Action are DO
                             readOnlyHint=command.command_type in ["INFO", "TEMP"],
+                            # Shows that it depends on other systems to be online
                             openWorldHint=len(getattr(system, "requires", [])) > 0,
                         ),
                         transform_args={
@@ -308,6 +324,175 @@ def generate_commands():
 
 
 generate_commands()
+
+# Define the allowed values
+RequestFields: TypeAlias = Literal[
+    "system" "system_version",
+    "instance_name",
+    "command",
+    "command_display_name",
+    "command_type",
+    "parameters",
+    "comment",
+    "metadata",
+    "output_type",
+    "namespace",
+    "parent_id",
+    "children",
+    "output",
+    "status",
+    "created_at",
+    "updated_at",
+    "status_updated_at",
+    "error_class",
+    "has_parent",
+    "hidden",
+    "requester",
+    "is_event",
+    "source_garden",
+    "target_garden",
+    "root_command_type",
+]
+
+
+@mcp.tool
+def get_requests(
+    include_children: bool = False,
+    start: int = None,
+    length: int = 10,
+    order: Literal["asc", "desc"] = "asc",
+    order_by: RequestFields = None,
+    include_fields: list[RequestFields] = [
+        "id",
+        "command",
+        "namespace",
+        "system",
+        "system_version",
+        "instance_name",
+        "status",
+        "created_at",
+        "comment",
+        "source_garden",
+        "metadata",
+    ],
+    garden_name: str = None,
+    namespace: str = None,
+    system_name: str = None,
+    system_version: str = None,
+    instance_name: str = None,
+    command_name: str = None,
+    comment: str = None,
+):
+    """
+    Return a list of Request objects filtered by the provided parameters.
+
+    Args:
+        include_children (bool): Whether to include child requests. Defaults to False.
+        start (int): The starting index of the requests to return. Defaults to None.
+        length (int): The number of requests to return. Defaults to 10.
+        order (Literal["asc", "desc"]): The order in which to return the requests. Defaults to "asc".
+        order_by (RequestFields): The field to order the requests by. Defaults to None.
+        include_fields (list[RequestFields]): The fields to include in the returned requests. Defaults to a list of common fields.
+        garden_name (str): The name of the garden to filter by. Defaults to None.
+        namespace (str): The namespace to filter by. Defaults to None.
+        system_name (str): The name of the system to filter by. Defaults to None.
+        system_version (str): The version of the system to filter by. Defaults to None.
+        instance_name (str): The name of the instance to filter by. Defaults to None.
+        command_name (str): The name of the command to filter by. Defaults to None.
+        comment (str): The comment to filter by. Defaults to None.
+
+    Returns:
+        list: A list of Request objects filtered by the provided parameters.
+    """
+
+    client = EasyClient(**bg_connection_args)
+
+    kwargs = {}
+    query = []
+    if include_children is not None:
+        kwargs["include_children"] = include_children
+    if start is not None:
+        kwargs["start"] = start
+    if length is not None:
+        kwargs["length"] = length
+    if order is not None:
+        kwargs["order"] = order
+    if order_by is not None:
+        kwargs["order_by"] = order_by
+    if include_fields is not None:
+        kwargs["include_fields"] = include_fields
+
+    if garden_name is not None:
+        query.append(
+            {"field_name": "garden_name", "modifier": "", "value": garden_name}
+        )
+    if namespace is not None:
+        query.append({"field_name": "namespace", "modifier": "", "value": namespace})
+    if system_name is not None:
+        query.append(
+            {"field_name": "system_name", "modifier": "", "value": system_name}
+        )
+    if system_version is not None:
+        query.append(
+            {"field_name": "system_version", "modifier": "", "value": system_version}
+        )
+    if instance_name is not None:
+        query.append(
+            {"field_name": "instance_name", "modifier": "", "value": instance_name}
+        )
+    if command_name is not None:
+        query.append(
+            {"field_name": "command_name", "modifier": "", "value": command_name}
+        )
+    if comment is not None:
+        query.append({"field_name": "comment", "modifier": "", "value": comment})
+
+    if len(query) > 0:
+        kwargs["query"] = query
+
+    requests = client.get_requests(**kwargs)
+    return SchemaParser().serialize_request(
+        request=requests, to_string=False, many=True
+    )
+
+
+@mcp.tool
+def get_request(request_id: str):
+    """Return a specific Request object for request_id"""
+    client = EasyClient(**bg_connection_args)
+    request = client.get_request(request_id)
+    return SchemaParser().serialize_request(
+        request=request, to_string=False, many=False
+    )
+
+
+@mcp.tool
+def get_systems():
+    """Returns the list of Systems connected"""
+    client = EasyClient(**bg_connection_args)
+    systems = client.find_systems()
+    return SchemaParser().serialize_system(system=systems, to_string=False, many=True)
+
+
+@mcp.tool
+def get_gardens():
+    """Returns the list of Gardens"""
+    client = EasyClient(**bg_connection_args)
+    gardens = client.get_gardens()
+    return SchemaParser().serialize_garden(garden=gardens, to_string=False, many=True)
+
+
+@mcp.tool
+async def reload_white_list_tools():
+    """Reload all of the system tools off the white list"""
+    tools = await mcp.list_tools()
+    for tool in tools:
+        # Check custom metadata dictionary
+        if tool.meta and tool.meta.get("generated") == True:
+            mcp.remove_tool(tool.name)
+
+    generate_commands()
+
 
 # Create the ASGI application app for production servers
 app = mcp.http_app(stateless_http=True)
